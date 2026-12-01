@@ -648,6 +648,7 @@ async function generateLectureCards(client, model, pdf, buffer) {
     // This allows e.g. a card spanning original pages 7–10.
     groups = reconcileLectureWindowGroups(windowResults, pdf.numPages);
   }
+  const missingExplanations = [];
   const cards = new Array(groups.length);
   let nextIndex = 0;
   let completed = 0;
@@ -687,13 +688,33 @@ async function generateLectureCards(client, model, pdf, buffer) {
           lectureTextContext(textByPage, group.pages)
         ].join('\n\n');
         let explanation;
-        try {
-          explanation = normalizeLectureExplanation(
-            await client.generateJson({ model, prompt, images: groupImages })
-          );
-        } catch (error) {
-          throw new Error('Could not generate a teaching explanation for pages ' +
-            group.pages.join(', ') + ': ' + (error?.message || error));
+        const maxAttempts = 4;
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+          try {
+            explanation = normalizeLectureExplanation(
+              await client.generateJson({
+                model, images: groupImages,
+                prompt: attempt === 1 ? prompt : prompt +
+                  '\n\nReturn one complete valid JSON object. Keep the explanation concise enough to avoid truncation.'
+              })
+            );
+            break;
+          } catch (error) {
+            // HTTP quota/network retries are already handled by GeminiClient.
+            // Only retry invalid model output here; propagate other API errors.
+            if (!/Gemini returned (?:malformed JSON|incomplete JSON|no detailed lecture explanation|no text)/i.test(error?.message || '')) throw error;
+            console.warn('Invalid teaching response for pages ' + group.pages.join(', ') +
+              ' (attempt ' + attempt + '/' + maxAttempts + ').', error);
+            if (attempt < maxAttempts) {
+              setStatus('Retrying explanation for pages ' + group.pages.join(', ') +
+                ' (' + (attempt + 1) + '/' + maxAttempts + ')…', null);
+              await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
+            } else {
+              // Preserve the original slides and searchable text even without AI notes.
+              explanation = { explanation: 'AI explanation unavailable after multiple attempts. Refer to the original slides above.' };
+              missingExplanations.push(group.pages.join(', '));
+            }
+          }
         }
         // As before, the whole-PDF group title is the actual card front;
         // the explanation cannot silently replace it.
@@ -707,7 +728,7 @@ async function generateLectureCards(client, model, pdf, buffer) {
   }
   const parallelism = Math.max(1, Math.min(50, Number(ui.legacyParallelism.value) || 10));
   await Promise.all(Array.from({ length: Math.min(parallelism, groups.length) }, () => processNextGroup()));
-  return { cards, imageBytes };
+  return { cards, imageBytes, missingExplanations };
 }
 
 async function mediaForCards(packageObject, pdf, cards, fileIndex, { forceAll = false, imageCache = null } = {}) {
@@ -830,7 +851,7 @@ async function processPdf(file, fileIndex, totalFiles, client, model) {
   const count = await createDeck(cards, safeDeckName(file.name), {
     pdf, fileIndex, lecture, imageCache: generated?.imageBytes
   });
-  return { name: file.name, count, pages: pdf.numPages };
+  return { name: file.name, count, pages: pdf.numPages, missingExplanations: generated?.missingExplanations || [] };
 }
 
 async function processText(client, model) {
@@ -957,7 +978,7 @@ function renderResults(results) {
   ui.results.innerHTML = results.map(result => `
     <div class="result-card">
       <span class="result-check">✓</span>
-      <div><strong>${escapeHtml(result.name)}</strong><p>${result.kind === 'explanations' ? `${result.count} explained slides` : `${result.count} cards`}${result.pages ? ` · ${result.pages} PDF pages` : ''} · download started</p></div>
+      <div><strong>${escapeHtml(result.name)}</strong><p>${result.kind === 'explanations' ? `${result.count} explained slides` : `${result.count} cards`}${result.pages ? ` · ${result.pages} PDF pages` : ''} · download started</p>${result.missingExplanations?.length ? `<p>AI explanations unavailable for ${result.missingExplanations.length} topic group(s): pages ${escapeHtml(result.missingExplanations.join('; '))}. Original slides retained.</p>` : ''}</div>
     </div>`).join('');
 }
 
